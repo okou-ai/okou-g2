@@ -27,7 +27,11 @@
         "https://main.d.fallback.ably-realtime.com",
         "wss://main.d.fallback.ably-realtime.com",
         "https://main.e.fallback.ably-realtime.com",
-        "wss://main.e.fallback.ably-realtime.com"
+        "wss://main.e.fallback.ably-realtime.com",
+        "https://internet-up.ably-realtime.com",
+        "wss://ws-up.ably-realtime.com",
+        "https://help.ably.io",
+        "https://react.dev"
       ]
     },
     {
