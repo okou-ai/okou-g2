@@ -2,11 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SignJWT, UnsecuredJWT } from 'jose'
 import worker, { type Env } from '../../worker'
 import { DEVICE_SCOPE, MCP_URL } from '../config'
-import { rpc, toolResult } from './mcp-fixture'
 const env: Env = { OAUTH_CLIENT_ID: 'fixture' }
 const origin = 'https://g2.okou.ai'
-const fileId = crypto.randomUUID()
-const storage = 'https://user-artifact-private-prod.98b0b14cee451004596479a689d2071b.r2.cloudflarestorage.com/clip?signature=fixture'
 
 function request(path: string, body: BodyInit = '{}', headers: Record<string, string> = {}) {
   return worker.fetch(new Request(origin + '/api/' + path, { method: 'POST', headers: { origin, 'content-type': 'application/json', ...headers }, body }), env)
@@ -111,40 +108,5 @@ describe('device OAuth endpoints', () => {
     vi.stubGlobal('fetch', post)
     expect((await request('auth/logout', '{}', { origin: 'https://other.example' })).status).toBe(403)
     expect(post).not.toHaveBeenCalled()
-  })
-})
-
-describe('private WAV upload', () => {
-  const headers = { 'content-type': 'audio/wav', 'content-length': '48', authorization: 'Bearer fixture' }
-  it('uses the bearer only at Okou and completes the exact prepared upload', async () => {
-    const post = vi.fn(async (url: string, init: RequestInit) => {
-      if (url === storage) return new Response(null, { status: 200 })
-      expect(url).toBe(MCP_URL)
-      expect(new Headers(init.headers).get('authorization')).toBe('Bearer fixture')
-      const { name, arguments: args } = rpc(init).params
-      if (name === 'prepare_voice_upload') {
-        expect(args).toEqual({ filename: 'recording.wav', size: 48 })
-        return toolResult(init, { id: fileId, uploadUrl: storage, uploadHeaders: { 'x-amz-meta-artifact-id': fileId } })
-      }
-      expect(name).toBe('complete_voice_upload')
-      expect(args).toEqual({ id: fileId })
-      return toolResult(init, { id: fileId })
-    })
-    vi.stubGlobal('fetch', post)
-    const bytes = new Uint8Array(48)
-    expect(await (await request('voice', bytes, headers)).json()).toEqual({ id: fileId })
-    expect(post.mock.calls.map(([url]) => url)).toEqual([MCP_URL, storage, MCP_URL])
-    const put = post.mock.calls[1][1]
-    expect(put.method).toBe('PUT')
-    expect(put.redirect).toBe('error')
-    expect(new Headers(put.headers).get('authorization')).toBeNull()
-    expect(new Headers(put.headers).get('x-amz-meta-artifact-id')).toBe(fileId)
-    expect(new Uint8Array(await (put.body as Blob).arrayBuffer())).toEqual(bytes)
-  })
-  it('stops before uploading audio to an unexpected destination', async () => {
-    const post = vi.fn(async (_url: string, init: RequestInit) => toolResult(init, { id: fileId, uploadUrl: 'https://elsewhere.example/clip' }))
-    vi.stubGlobal('fetch', post)
-    expect((await request('voice', new Uint8Array(48), headers)).status).toBe(502)
-    expect(post).toHaveBeenCalledTimes(1)
   })
 })

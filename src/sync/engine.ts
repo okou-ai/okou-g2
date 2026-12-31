@@ -2,7 +2,7 @@ import { ApiError, OkouApiClient, type TokenProvider } from '../api/client'
 import { requireCancellationGrant } from '../device-protocol'
 import { DeviceStore } from '../store'
 import type { Identity } from '../types'
-import type { RecordedVoice } from '../lens/recording'
+import { RecordedVoice } from '../lens/recording'
 import { LENS_CONTEXT } from '../lens/display'
 import type { LensReply, TaskTarget } from '../lens/messages'
 import { readHistory, type History } from './messages'
@@ -39,7 +39,6 @@ export class DeviceChat {
   private refreshing: Promise<void> | null = null
   private dirty = false
   private sending = false
-  private readonly uploaded = new WeakMap<RecordedVoice, string[]>()
 
   constructor(private readonly identity: Identity, getToken: TokenProvider,
       private readonly onChange: (state: ChatState) => void) {
@@ -167,6 +166,14 @@ export class DeviceChat {
     }
   }
 
+  createRecording(thread: string) {
+    this.assertTarget(thread)
+    return RecordedVoice.create(async chunk => {
+      if (!chunk.discard) this.assertTarget(thread)
+      return this.api.call<{ offset: number; fileId?: string }>('upload_voice_chunk', chunk)
+    })
+  }
+
   async sendVoice(thread: string, audio: RecordedVoice): Promise<'sent' | 'pending'> {
     this.assertTarget(thread)
     if (this.sending) throw new Error('Another recording is being sent')
@@ -174,17 +181,7 @@ export class DeviceChat {
     try {
       if (this.acceptedInput === audio.clientEventId || this.observedInput(audio.clientEventId)) return 'sent'
       if (this.pending) throw new Error('The previous send is awaiting confirmation')
-      const fileCount = audio.fileCount
-      if (!fileCount) throw new Error('No audio captured')
-      const fileIds = this.uploaded.get(audio) ?? []
-      this.uploaded.set(audio, fileIds)
-      // Keep each completed upload across an explicit retry. The ordered parts
-      // form one chat input even when a recording exceeds one transcription batch.
-      while (fileIds.length < fileCount) {
-        const wav = audio.file(fileIds.length)
-        this.assertTarget(thread)
-        fileIds.push(await this.api.upload(wav))
-      }
+      const fileIds = await audio.finishUpload()
       const token = await this.api.getToken()
       this.assertTarget(thread)
       return await this.submit(thread, { clientEventId: audio.clientEventId, fileIds }, token, true)

@@ -1,5 +1,4 @@
 import { auth, json } from './oauth'
-import { uploadVoice } from './voice'
 
 export interface Env {
   OAUTH_CLIENT_ID: string
@@ -18,7 +17,6 @@ export default {
     if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405)
     if (request.headers.get('origin') !== url.origin) return json({ error: 'invalid_origin' }, 403)
     try {
-      if (url.pathname === '/api/voice') return await uploadVoice(request)
       if (url.pathname.startsWith('/api/auth/')) return await auth(request, url.pathname.slice(10), env.OAUTH_CLIENT_ID)
       return json({ error: 'not_found' }, 404)
     } catch {

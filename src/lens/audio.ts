@@ -1,6 +1,6 @@
 import { AudioInputSource, type EvenAppBridge } from '@evenrealities/even_hub_sdk'
 import { AUDIO_SAMPLE_RATE } from '../config'
-import { PCM_SEGMENT_BYTES, RecordedVoice } from './recording'
+import type { RecordedVoice } from './recording'
 
 /** Normalize the several shapes a host may use for the PCM payload. */
 function toBytes(pcm: unknown): Uint8Array | null {
@@ -23,27 +23,21 @@ export interface Recorder {
   cancel(): Promise<void>
 }
 
-export async function startRecording(bridge: EvenAppBridge, onSecond?: () => void): Promise<Recorder> {
-  const recording = new RecordedVoice()
-  let buffer = new Uint8Array(PCM_SEGMENT_BYTES)
-  let used = 0
+export async function startRecording(bridge: EvenAppBridge, recording: RecordedVoice, onSecond?: () => void): Promise<Recorder> {
   let totalBytes = 0
   let seconds = 0
+  let failed = false
   const unsubscribe = bridge.onEvenHubEvent(event => {
-    const bytes = toBytes(event.audioEvent?.audioPcm)
-    if (!bytes) return
-    for (let offset = 0; offset < bytes.length;) {
-      const count = Math.min(buffer.length - used, bytes.length - offset)
-      buffer.set(bytes.subarray(offset, offset + count), used)
-      used += count
-      offset += count
-      if (used === buffer.length) {
-        recording.append(buffer.buffer)
-        buffer = new Uint8Array(PCM_SEGMENT_BYTES)
-        used = 0
-      }
+    if (failed || !event.audioEvent) return
+    try {
+      const bytes = toBytes(event.audioEvent.audioPcm)
+      if (!bytes) return
+      recording.append(bytes)
+      totalBytes += bytes.length
+    } catch {
+      failed = true
+      return
     }
-    totalBytes += bytes.length
     const elapsed = Math.floor(totalBytes / (2 * AUDIO_SAMPLE_RATE))
     if (elapsed !== seconds) {
       seconds = elapsed
@@ -54,6 +48,7 @@ export async function startRecording(bridge: EvenAppBridge, onSecond?: () => voi
     if (!await bridge.audioControl(true, AudioInputSource.Glasses)) throw new Error('The glasses microphone did not start')
   } catch (error) {
     unsubscribe()
+    void recording.discard()
     throw error
   }
 
@@ -64,10 +59,18 @@ export async function startRecording(bridge: EvenAppBridge, onSecond?: () => voi
   return {
     get seconds() { return seconds },
     async stop() {
-      await closeMic()
-      recording.append(buffer.buffer.slice(0, used - used % 2))
-      return recording.fileCount ? recording : null
+      try {
+        await closeMic()
+        if (failed) throw new Error('Could not encode the recording')
+        return recording.stop()
+      } catch (error) {
+        void recording.discard()
+        throw error
+      }
     },
-    cancel: closeMic,
+    cancel() {
+      void recording.discard()
+      return closeMic()
+    },
   }
 }

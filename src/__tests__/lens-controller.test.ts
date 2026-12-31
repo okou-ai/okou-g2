@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import {
   ImageRawDataUpdate, ImageRawDataUpdateResult, OsEventTypeList as Gesture, type EvenAppBridge, type EvenHubEvent,
   type CreateStartUpPageContainer, type RebuildPageContainer, type TextContainerUpgrade,
 } from '@evenrealities/even_hub_sdk'
-import type { RecordedVoice } from '../lens/recording'
+import { loadLibopus } from 'libopus-wasm'
+import { RecordedVoice, type VoiceChunk } from '../lens/recording'
 import { getTextWidth } from '@evenrealities/pretext'
 import { listeningLabel } from '../lens/screens'
 import { LensController, type LensView } from '../lens/controller'
@@ -24,6 +25,7 @@ const signingIn = { awaitingSignIn: true, canRecord: false, thread: null, status
 const task = { kind: 'run', id: 'running' } as const
 const reply = (seqId: number, text: string): LensReply => ({ id: String(seqId), seqId, text })
 
+beforeAll(async () => { await loadLibopus() })
 beforeEach(() => { vi.useFakeTimers() })
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
@@ -44,15 +46,19 @@ async function setup(open = async () => true, stop = async () => true, initial: 
     onEvenHubEvent: (cb: (e: EvenHubEvent) => void) => { listeners.add(cb); return () => { listeners.delete(cb) } },
     shutDownPageContainer: vi.fn(async () => true),
   }
-  const sentWavs: Blob[] = []
+  const chunks: VoiceChunk[] = []
+  const create = () => RecordedVoice.create(async chunk => {
+    chunks.push(chunk)
+    return { offset: chunk.offset + chunk.packets.length, fileId: chunk.samples ? crypto.randomUUID() : undefined }
+  })
   const send = vi.fn(async (_thread: string, audio: RecordedVoice) => {
-    for (let index = 0; index < audio.fileCount; index++) sentWavs.push(await audio.file(index))
+    await audio.finishUpload()
     return 'sent' as const
   })
   const cancel = vi.fn(async () => {})
   const refresh = vi.fn()
   const error = vi.fn()
-  const controller = new LensController(bridge as unknown as EvenAppBridge, send, refresh, error, cancel)
+  const controller = new LensController(bridge as unknown as EvenAppBridge, send, refresh, error, cancel, create)
   onTestFinished(() => controller.close())
   controller.update({ ...ready, ...initial })
   await controller.start()
@@ -66,7 +72,7 @@ async function setup(open = async () => true, stop = async () => true, initial: 
   const box = (name: string) => page().textObject?.find(v => v.containerName === name)
   const options = () => page().listObject?.[0]?.itemContainer?.itemName
   await settle()
-  return { emit, controller, bridge, send, sentWavs, cancel, refresh, error, update, tap, select, frame, page, box, options }
+  return { emit, controller, bridge, send, chunks, cancel, refresh, error, update, tap, select, frame, page, box, options }
 }
 
 describe('glasses reader', () => {
@@ -389,7 +395,7 @@ describe('glasses microphone', () => {
     await g.tap(Gesture.DOUBLE_CLICK_EVENT)
     closed()
     await vi.advanceTimersByTimeAsync(0)
-    expect(g.sentWavs.map(wav => wav.size)).toEqual([48])
+    expect(g.chunks.map(chunk => chunk.samples)).toEqual([2])
     expect(g.bridge.shutDownPageContainer).not.toHaveBeenCalled()
   })
 
@@ -404,12 +410,9 @@ describe('glasses microphone', () => {
     await g.tap()
     expect(g.send).toHaveBeenCalledTimes(1)
     const [thread] = g.send.mock.calls[0]!
-    const [audio] = g.sentWavs
     expect(thread).toBe('bound')
-    expect(audio.type).toBe('audio/wav')
-    const bytes = new Uint8Array(await audio.arrayBuffer())
-    expect(new DataView(bytes.buffer).getUint32(24, true)).toBe(16000)
-    expect([...bytes.slice(44)]).toEqual([1, 0, 2, 0, 1, 0, 2, 0])
+    expect(g.chunks).toMatchObject([{ offset: 0, samples: 4, preSkip: 312 }])
+    expect(g.chunks[0].packets).toHaveLength(1)
     expect(g.bridge.audioControl).toHaveBeenLastCalledWith(false)
     expect(g.box('primary-hint')?.content).toBe('Tap to speak')
     await g.update({ reply: reply(1, 'Answer') })
@@ -431,6 +434,16 @@ describe('glasses microphone', () => {
     expect(g.bridge.audioControl).toHaveBeenLastCalledWith(false)
     await vi.advanceTimersByTimeAsync(15_000)
     expect(g.page().imageObject).toBeUndefined()
+    expect(g.send).not.toHaveBeenCalled()
+  })
+
+  it('discards a staged prefix on hold without sending a message', async () => {
+    const g = await setup()
+    await g.tap()
+    await g.emit({ audioEvent: { audioPcm: new Uint8Array(160_000) } } as EvenHubEvent)
+    expect(g.chunks).toHaveLength(1)
+    await g.tap(Gesture.LONG_PRESS_EVENT)
+    expect(g.chunks[1]).toMatchObject({ recordingId: g.chunks[0].recordingId, offset: 250, packets: [], discard: true })
     expect(g.send).not.toHaveBeenCalled()
   })
 
@@ -468,17 +481,16 @@ describe('glasses microphone', () => {
     await vi.advanceTimersByTimeAsync(61_000)
     await g.frame(); await g.tap()
     expect(g.send).toHaveBeenCalledTimes(1)
-    expect([...new Uint8Array(await g.sentWavs[0].arrayBuffer()).slice(44)]).toEqual([1, 0, 2, 0, 1, 0, 2, 0])
+    expect(g.chunks.map(chunk => chunk.samples)).toEqual([4])
   })
 
   it('keeps the whole recording available to an explicit send while the lens exits', async () => {
     const g = await setup()
     let resume!: () => void
     const paused = new Promise<void>(resolve => { resume = resolve })
-    const delivered: Blob[] = []
     g.send.mockImplementationOnce(async (_thread, audio) => {
       await paused
-      delivered.push(await audio.file(0))
+      await audio.finishUpload()
       return 'sent'
     })
     await g.tap(); await g.frame(); await g.tap()
@@ -489,7 +501,7 @@ describe('glasses microphone', () => {
     await g.tap(Gesture.SYSTEM_EXIT_EVENT)
     resume()
     await vi.advanceTimersByTimeAsync(0)
-    expect(delivered.map(wav => wav.size)).toEqual([48])
+    expect(g.chunks.map(chunk => chunk.samples)).toEqual([2])
     expect(g.send).toHaveBeenCalledTimes(1)
   })
 
