@@ -1,7 +1,5 @@
 import { version } from '../../app.json'
-import { MAX_WAV_BYTES, MCP_URL } from '../config'
-import { isUuid } from '../types'
-import { isPrivateAudioUrl } from './private-audio'
+import { MCP_URL } from '../config'
 
 const protocol = '2026-07-28'
 const clientMeta = {
@@ -11,11 +9,7 @@ const clientMeta = {
 }
 
 type Tool = 'create_chat_thread' | 'get_chat_messages' | 'get_chat_realtime_token' | 'send_chat_message' |
-  'revoke_queued_message' | 'cancel_run' | 'prepare_voice_upload' | 'complete_voice_upload'
-
-const uploadStatus: Readonly<Record<string, number | undefined>> = {
-  BAD_REQUEST: 400, UNAUTHORIZED: 401, FORBIDDEN: 403, NOT_FOUND: 404, CONFLICT: 409,
-}
+  'revoke_queued_message' | 'cancel_run' | 'upload_voice_chunk'
 
 export class ApiError extends Error {
   constructor(tool: Tool, readonly status: number | null, readonly code?: string) {
@@ -28,10 +22,6 @@ export class ApiError extends Error {
     if (this.status !== null) return this.status >= 400 && this.status < 500 && this.status !== 408 && this.status !== 409 && this.status !== 429
     return ['BAD_REQUEST', 'INVALID_REQUEST', 'UNAUTHORIZED', 'FORBIDDEN', 'NOT_FOUND', 'CHAT_THREAD_NOT_FOUND'].includes(this.code ?? '')
   }
-}
-
-export class VoiceUploadError extends Error {
-  constructor(readonly code: string, readonly status: number, message: string) { super(message) }
 }
 
 export type TokenProvider = () => Promise<string>
@@ -73,36 +63,5 @@ export class OkouApiClient {
     const body = reply.result?.structuredContent
     if (!body || typeof body !== 'object') throw new Error('Missing MCP tool result')
     return body
-  }
-
-  private async uploadTool<T>(tool: 'prepare_voice_upload' | 'complete_voice_upload', args: object): Promise<T> {
-    try { return await this.call<T>(tool, args) }
-    catch (error) {
-      this.signal.throwIfAborted()
-      const status = error instanceof ApiError ? error.status ?? uploadStatus[error.code ?? ''] : undefined
-      throw new VoiceUploadError(tool === 'prepare_voice_upload' ? 'prepare_failed' : 'complete_failed', status ?? 502,
-        error instanceof Error ? error.message : 'Voice upload failed')
-    }
-  }
-
-  async upload(audio: Blob): Promise<string> {
-    if (audio.type !== 'audio/wav' || audio.size <= 44 || audio.size > MAX_WAV_BYTES) throw new VoiceUploadError('invalid_wav', 400, 'Invalid recording')
-    const prepared = await this.uploadTool<{ id: string; uploadUrl: string; uploadHeaders?: Record<string, string> }>(
-      'prepare_voice_upload', { filename: 'recording.wav', size: audio.size })
-    if (!isUuid(prepared.id) || !isPrivateAudioUrl(prepared.uploadUrl)) throw new VoiceUploadError('invalid_upload_target', 502, 'Invalid private upload target')
-    const headers = new Headers(prepared.uploadHeaders)
-    headers.delete('authorization')
-    headers.set('content-type', audio.type)
-    const response = await fetch(prepared.uploadUrl, {
-      method: 'PUT', headers: Object.fromEntries(headers), body: audio, credentials: 'omit', redirect: 'error',
-      referrerPolicy: 'no-referrer', signal: this.signal,
-    }).catch(() => {
-      this.signal.throwIfAborted()
-      throw new VoiceUploadError('storage_upload_failed', 502, 'Could not upload the recording to R2.')
-    })
-    if (!response.ok) throw new VoiceUploadError('storage_upload_failed', 502, 'R2 recording upload returned HTTP ' + response.status + '.')
-    const completed = await this.uploadTool<{ id: string }>('complete_voice_upload', { id: prepared.id })
-    if (completed.id !== prepared.id) throw new VoiceUploadError('invalid_upload_receipt', 502, 'Invalid voice upload receipt')
-    return prepared.id
   }
 }

@@ -1,13 +1,14 @@
 import { UnsecuredJWT } from 'jose'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { OkouApiClient } from '../api/client'
+import { ApiError, OkouApiClient } from '../api/client'
 import { CHAT_SCOPES, DEVICE_SCOPE, MCP_URL } from '../config'
 import { DeviceStore } from '../store'
 import { DeviceChat, initialChat, type ChatState } from '../sync/engine'
 import { startRecording } from '../lens/audio'
 import { LENS_CONTEXT } from '../lens/display'
 import type { EvenAppBridge, EvenHubEvent } from '@evenrealities/even_hub_sdk'
-import { RecordedVoice, PCM_SEGMENT_BYTES } from '../lens/recording'
+import { createDecoder } from 'libopus-wasm'
+import { RecordedVoice, type VoiceChunk } from '../lens/recording'
 import { readHistory } from '../sync/messages'
 import { watchThread } from '../sync/realtime'
 import type { ChatEventRow } from '../types'
@@ -222,83 +223,157 @@ describe('cancel current task', () => {
 })
 
 describe('voice delivery', () => {
-  it('buffers a continuous 14-minute take, retries only the unfinished WAV and sends one ordered input', async () => {
-    const owner = identity(), files: string[] = [crypto.randomUUID(), crypto.randomUUID()]
-    const storage = 'https://user-artifact-private-prod.98b0b14cee451004596479a689d2071b.r2.cloudflarestorage.com/'
-    const actions: string[] = [], uploads: number[] = []
-    let thread = '', failSecond = true
+  it('uploads while recording, keeps the last batch on a lost receipt and sends long clips in order', async () => {
+    const files = [crypto.randomUUID(), crypto.randomUUID()]
+    const sends: unknown[] = [], chunks: VoiceChunk[] = []
+    let lostFinalReceipt = false
+    let thread = ''
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-      if (url.startsWith(storage)) {
-        const file = files.indexOf(url.slice(storage.length))
-        uploads.push(file)
-        if (file === 1 && failSecond) { failSecond = false; return new Response(null, { status: 503 }) }
-        const data = new Uint8Array(await (init.body as Blob).arrayBuffer())
-        expect(new DataView(data.buffer).getUint32(40, true)).toBe(data.length - 44)
-        const segments = file === 0 ? 54 : 2
-        expect(data.length).toBe(44 + PCM_SEGMENT_BYTES * segments + (file === 1 ? 2 : 0))
-        for (let i = 0; i < segments; i++) {
-          const value = i + (file === 0 ? 0 : 54)
-          const chunk = data.subarray(44 + i * PCM_SEGMENT_BYTES, 44 + (i + 1) * PCM_SEGMENT_BYTES)
-          expect(chunk.every(byte => byte === value)).toBe(true)
-        }
-        if (file === 1) expect([...data.slice(-2)]).toEqual([213, 47])
-        return new Response(null, { status: 200 })
-      }
       const { name, arguments: args } = tool(url, init)
       if (name === 'create_chat_thread') { thread = String(args.clientThreadId); return toolResult(init, { threadId: thread }) }
       if (name === 'get_chat_messages') return page(init, [])
-      actions.push(name)
-      if (name === 'prepare_voice_upload') {
-        const file = files[Number(args.size) > PCM_SEGMENT_BYTES * 3 ? 0 : 1]
-        return toolResult(init, { id: file, uploadUrl: storage + file })
+      if (name === 'upload_voice_chunk') {
+        const chunk = args as unknown as VoiceChunk
+        chunks.push(chunk)
+        const offset = chunk.offset + chunk.packets.length
+        if (!chunk.samples) return toolResult(init, { offset })
+        const secondClip = chunk.recordingId !== chunks[0].recordingId
+        if (secondClip && !lostFinalReceipt) {
+          lostFinalReceipt = true
+          throw new TypeError('Lost final receipt')
+        }
+        return toolResult(init, { offset, fileId: files[secondClip ? 1 : 0] })
       }
-      if (name === 'complete_voice_upload') return toolResult(init, { id: args.id })
       expect(name).toBe('send_chat_message')
-      expect(args.userMessage).toEqual({ version: 1, parts: [
-        ...files.map(fileId => ({ type: 'voice', clips: [{ fileId }] })), { type: 'additional_info', text: LENS_CONTEXT },
-      ] })
+      sends.push(args.userMessage)
       return toolResult(init, { threadId: thread, eventId: args.clientEventId })
     })
     let listener!: (event: EvenHubEvent) => void
-    const bridge = { audioControl: vi.fn(async () => true), onEvenHubEvent: (handler: typeof listener) => {
+    const bridge = { audioControl: async () => true, onEvenHubEvent: (handler: typeof listener) => {
       listener = handler
       return () => {}
     } } as unknown as EvenAppBridge
-    const chat = new DeviceChat(owner, async () => 'fixture', () => {})
-    await chat.refresh()
-    const recorder = await startRecording(bridge)
-    const feed = (bytes: Uint8Array) => listener({ audioEvent: { audioPcm: bytes } } as EvenHubEvent)
+    const chat = new DeviceChat(identity(), async () => 'fixture', () => {})
     try {
-      // One host frame crosses each 15-second boundary, including a split PCM sample.
-      let carry = new Uint8Array()
-      for (let i = 0; i < 56; i++) {
-        const data = new Uint8Array(PCM_SEGMENT_BYTES).fill(i)
-        const frame = new Uint8Array(carry.length + data.length - 1)
-        frame.set(carry); frame.set(data.subarray(0, -1), carry.length)
-        feed(frame)
-        carry = data.slice(-1)
-      }
-      feed(new Uint8Array([carry[0], 213, 47]))
+      await chat.refresh()
+      const recorder = await startRecording(bridge, await chat.createRecording(thread))
+      const feed = (bytes: Uint8Array) => listener({ audioEvent: { audioPcm: bytes } } as EvenHubEvent)
+      feed(new Uint8Array(159_999))
+      expect(chunks).toHaveLength(0)
+      feed(Uint8Array.of(1))
+      await vi.waitFor(() => expect(chunks).toHaveLength(1))
+      expect(chunks[0].packets).toHaveLength(250)
+      expect(chunks[0].samples).toBeUndefined()
+      expect(sends).toHaveLength(0)
+      for (let i = 1; i < 168; i++) feed(new Uint8Array(160_000))
+      feed(Uint8Array.of(213, 47))
       const draft = (await recorder.stop())!
-      expect(draft.fileCount).toBe(2)
-      expect(actions).toHaveLength(0)
-      await expect(chat.sendVoice(thread, draft)).rejects.toThrow('503')
+      await expect(chat.sendVoice(thread, draft)).rejects.toThrow('Lost final receipt')
+      expect(sends).toHaveLength(0)
       await expect(chat.sendVoice(thread, draft)).resolves.toBe('sent')
-      expect(uploads).toEqual([0, 1, 1])
-      expect(actions.filter(action => action === 'send_chat_message')).toHaveLength(1)
+      expect(chunks).toHaveLength(171)
+      const first = chunks[0].recordingId, second = chunks[162].recordingId
+      expect(first).not.toBe(second)
+      for (let i = 0; i < 168; i++) {
+        expect(chunks[i].recordingId).toBe(i < 162 ? first : second)
+        expect(chunks[i].offset).toBe((i % 162) * 250)
+        expect(chunks[i].packets).toHaveLength(250)
+        expect(chunks[i].samples).toBeUndefined()
+      }
+      expect(chunks[168]).toMatchObject({ recordingId: first, samples: 810 * 16_000, offset: 40500 })
+      expect(chunks[169]).toMatchObject({ recordingId: second, samples: 480001, offset: 1500 })
+      expect(chunks[170]).toEqual(chunks[169])
+      expect(sends).toEqual([{ version: 1, parts: [
+        ...files.map(fileId => ({ type: 'voice', clips: [{ fileId }] })), { type: 'additional_info', text: LENS_CONTEXT },
+      ] }])
     } finally { chat.close() }
+  }, 30_000)
+
+  it('serializes a slow prefix, replays it exactly and flushes the codec delay for a split sample', async () => {
+    const chunks: VoiceChunk[] = []
+    const fileId = crypto.randomUUID()
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    const audio = await RecordedVoice.create(async chunk => {
+      chunks.push(chunk)
+      if (chunks.length === 1) { await held; throw new Error('Offline') }
+      return { offset: chunk.offset + chunk.packets.length, fileId: chunk.samples ? fileId : undefined }
+    })
+    const pcm = Int16Array.from({ length: 160_300 }, (_, i) => 15000 * Math.sin(i / 6))
+    const bytes = new Uint8Array(pcm.buffer)
+    audio.append(bytes.subarray(0, 639))
+    audio.append(bytes.subarray(639))
+    audio.stop()
+    const pending = audio.finishUpload()
+    expect(chunks).toHaveLength(1)
+    release()
+    await expect(pending).resolves.toEqual([fileId])
+    expect(chunks[1]).toEqual(chunks[0])
+    expect(chunks.map(chunk => chunk.offset)).toEqual([0, 0, 250, 500])
+    expect(chunks[3]).toMatchObject({ samples: pcm.length, preSkip: 312 })
+    expect(chunks[3].packets).toHaveLength(2)
+    const decoder = await createDecoder({ sampleRate: 16_000, channels: 1 })
+    try {
+      const decoded = chunks[1].packets.slice(0, 4).map(packet =>
+        decoder.decode(Uint8Array.from(atob(packet), c => c.charCodeAt(0))))
+      expect(decoded.every(frame => frame.length === 320)).toBe(true)
+      expect(decoded[3].some(sample => Math.abs(sample) > 1000)).toBe(true)
+    } finally { decoder.free() }
+  })
+
+  it('restores an expired prefix once on Send without changing the clip ID', async () => {
+    const fileId = crypto.randomUUID(), chunks: VoiceChunk[] = []
+    const audio = await RecordedVoice.create(async chunk => {
+      chunks.push(chunk)
+      if (chunk.samples && chunks.length === 2) throw new ApiError('upload_voice_chunk', null, 'CONFLICT')
+      return { offset: chunk.offset + chunk.packets.length, fileId: chunk.samples ? fileId : undefined }
+    })
+    audio.append(new Uint8Array(160_000))
+    audio.stop()
+    await expect(audio.finishUpload()).resolves.toEqual([fileId])
+    expect(chunks.map(chunk => chunk.offset)).toEqual([0, 250, 0, 250])
+    expect(chunks.slice(2)).toEqual(chunks.slice(0, 2))
+    expect(chunks[1]).toMatchObject({ samples: 80_000, preSkip: 312 })
+    expect(chunks[1].packets).toHaveLength(1)
+  })
+
+  it('stops draining queued audio when discarded during an upload', async () => {
+    let acknowledge!: () => void
+    const held = new Promise<void>(resolve => { acknowledge = resolve })
+    const chunks: VoiceChunk[] = []
+    const audio = await RecordedVoice.create(async chunk => {
+      chunks.push(chunk)
+      await held
+      return { offset: chunk.discard ? 0 : 250 }
+    })
+    audio.append(new Uint8Array(320_000))
+    const discarded = audio.discard()
+    acknowledge()
+    await discarded
+    expect(chunks).toHaveLength(2)
+    expect(chunks[1]).toMatchObject({ recordingId: chunks[0].recordingId, discard: true, packets: [], offset: 250 })
+  })
+
+  it('rejects an invalid receipt before marking the clip complete', async () => {
+    const fileId = crypto.randomUUID()
+    const upload = vi.fn().mockResolvedValueOnce({ offset: 2, fileId }).mockResolvedValueOnce({ offset: 1 })
+      .mockResolvedValue({ offset: 1, fileId })
+    const audio = await RecordedVoice.create(upload)
+    audio.append(new Uint8Array(4))
+    audio.stop()
+    await expect(audio.finishUpload()).rejects.toThrow('receipt')
+    await expect(audio.finishUpload()).rejects.toThrow('receipt')
+    await expect(audio.finishUpload()).resolves.toEqual([fileId])
+    expect(upload.mock.calls[2]).toEqual(upload.mock.calls[0])
   })
 
   it('keeps an accepted send working until its own event arrives and reconciles a promoted server event without a second send', async () => {
-    const audio = new RecordedVoice()
-    audio.append(new ArrayBuffer(4))
-    const owner = identity(), file = crypto.randomUUID(), event = audio.clientEventId, run = crypto.randomUUID()
-    const upload = 'https://user-artifact-private-prod.98b0b14cee451004596479a689d2071b.r2.cloudflarestorage.com/voice'
+    const owner = identity(), file = crypto.randomUUID(), run = crypto.randomUUID()
+    let event = ''
     const inputs: string[] = []
     let thread = '', state = initialChat
     const rows: ChatEventRow[] = []
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-      if (url === upload) return new Response()
       const call = tool(url, init)
       if (call.name === 'create_chat_thread') {
         thread = String(call.arguments.clientThreadId)
@@ -306,8 +381,7 @@ describe('voice delivery', () => {
         return toolResult(init, { threadId: thread })
       }
       if (call.name === 'get_chat_messages') return page(init, rows.filter(r => r.seqId > Number(call.arguments.sinceSeqId ?? 0)), rows.at(-1))
-      if (call.name === 'prepare_voice_upload') return toolResult(init, { id: file, uploadUrl: upload })
-      if (call.name === 'complete_voice_upload') return toolResult(init, { id: file })
+      if (call.name === 'upload_voice_chunk') return toolResult(init, { offset: 1, fileId: file })
       expect(call.name).toBe('send_chat_message')
       inputs.push(String(call.arguments.clientEventId))
       return toolResult(init, { threadId: thread, eventId: event })
@@ -315,6 +389,10 @@ describe('voice delivery', () => {
     const chat = new DeviceChat(owner, async () => 'fixture', s => { state = s })
     try {
       await chat.refresh()
+      const audio = await chat.createRecording(thread)
+      audio.append(new Uint8Array(4))
+      audio.stop()
+      event = audio.clientEventId
       expect(await chat.sendVoice(thread, audio)).toBe('sent')
       expect(await chat.sendVoice(thread, audio)).toBe('sent')
       rows.push(row(thread, 2, { eventType: 'usage.recorded' }))
@@ -333,17 +411,9 @@ describe('voice delivery', () => {
 
   it('retries the exact send after a lost response in the same launch and rebuilds from server events on reopening', async () => {
     const owner = identity(), file = crypto.randomUUID()
-    const uploadUrl = 'https://user-artifact-private-prod.98b0b14cee451004596479a689d2071b.r2.cloudflarestorage.com/clip'
     let thread = '', uploads = 0, rows: ChatEventRow[] = []
     const sends: Record<string, unknown>[] = []
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-      if (url === uploadUrl) {
-        uploads++
-        expect(init.method).toBe('PUT')
-        expect(init.credentials).toBe('omit')
-        expect(init.headers).toEqual({ 'content-type': 'audio/wav', 'x-amz-meta-artifact-id': file })
-        return new Response(null, { status: 200 })
-      }
       const call = tool(url, init)
       switch (call.name) {
         case 'create_chat_thread':
@@ -351,12 +421,10 @@ describe('voice delivery', () => {
           return toolResult(init, { threadId: thread })
         case 'get_chat_messages':
           return page(init, rows.filter(r => r.seqId > Number(call.arguments.sinceSeqId ?? 0)), rows.at(-1))
-        case 'prepare_voice_upload':
-          expect(call.arguments).toEqual({ filename: 'recording.wav', size: 48 })
-          return toolResult(init, { id: file, uploadUrl, uploadHeaders: { 'x-amz-meta-artifact-id': file } })
-        case 'complete_voice_upload':
-          expect(call.arguments).toEqual({ id: file })
-          return toolResult(init, { id: file })
+        case 'upload_voice_chunk':
+          uploads++
+          expect(call.arguments).toMatchObject({ samples: 2, offset: 0, preSkip: 312 })
+          return toolResult(init, { offset: 1, fileId: file })
         case 'send_chat_message':
           sends.push(call.arguments)
           throw new TypeError('Lost response')
@@ -368,13 +436,14 @@ describe('voice delivery', () => {
     let chat = open()
     try {
       await chat.refresh()
-      const wav = new RecordedVoice()
-      wav.append(new ArrayBuffer(4))
-      await expect(chat.sendVoice(thread, wav)).resolves.toBe('pending')
+      const audio = await chat.createRecording(thread)
+      audio.append(new Uint8Array(4))
+      audio.stop()
+      await expect(chat.sendVoice(thread, audio)).resolves.toBe('pending')
       await chat.refresh()
       expect(state.pending).toBe(true)
       expect(sends).toHaveLength(1)
-      expect(sends[0]).toEqual({ threadId: thread, clientEventId: wav.clientEventId,
+      expect(sends[0]).toEqual({ threadId: thread, clientEventId: audio.clientEventId,
         userMessage: { version: 1, parts: [{ type: 'voice', clips: [{ fileId: file }] },
           { type: 'additional_info', text: LENS_CONTEXT }] } })
       await chat.retryPending()

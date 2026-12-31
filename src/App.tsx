@@ -70,6 +70,10 @@ export default function App({ auth }: { auth: DeviceAuth }) {
         return client.sendVoice(id, audio)
       }, () => void engine.current?.refresh(), onError, async (thread, target) => {
         await engine.current?.cancelTask(thread, target)
+      }, thread => {
+        const client = engine.current
+        if (!client) throw new Error('Sign in before recording')
+        return client.createRecording(thread)
       })
       controller.current = lens
       lens.update(currentView.current)

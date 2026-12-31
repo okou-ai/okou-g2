@@ -55,7 +55,8 @@ export class LensController {
 
   constructor(private readonly bridge: EvenAppBridge, private readonly send: Voice,
     private readonly refresh: () => void, private readonly onError: (message: string) => void,
-    private readonly cancelTask: (thread: string, task: TaskTarget) => Promise<void>) {}
+    private readonly cancelTask: (thread: string, task: TaskTarget) => Promise<void>,
+    private readonly createRecording: (thread: string) => Promise<RecordedVoice>) {}
 
   async start() {
     if (await this.bridge.createStartUpPageContainer(startupPage(this.page())) !== 0) throw new Error('Could not open the G2 display')
@@ -104,6 +105,7 @@ export class LensController {
       this.micCleanup = this.recorder.cancel().catch(() => this.onError('Could not close the microphone'))
     }
     this.recorder = null
+    void this.clip?.discard()
     this.clip = null
     this.showReader()
   }
@@ -227,12 +229,15 @@ export class LensController {
     this.stage = 'starting'
     this.note = ''
     this.draw()
+    const thread = this.view.thread
     const version = ++this.revision
     // If the account changes while audioControl(true) is in flight, turn off
     // that microphone before a new capture is allowed to open it again.
     this.micCleanup = this.micCleanup.then(async () => {
       if (version !== this.revision) return
-      const recorder = await startRecording(this.bridge, () => {
+      const recording = await this.createRecording(thread)
+      if (version !== this.revision) { void recording.discard(); return }
+      const recorder = await startRecording(this.bridge, recording, () => {
         if (this.stage === 'recording') this.draw()
       })
       if (version !== this.revision) { await recorder.cancel(); return }
@@ -259,7 +264,7 @@ export class LensController {
       const stopped = recorder.stop()
       this.micCleanup = stopped.then(() => undefined, () => undefined)
       const audio = await stopped
-      if (version !== this.revision) return
+      if (version !== this.revision) { void audio?.discard(); return }
       if (!audio) { this.showReader('No audio captured') }
       else {
         this.clip = audio
@@ -276,7 +281,7 @@ export class LensController {
     if (!this.clip || !this.view.thread || this.stage !== 'review') return
     const version = this.revision
     const clip = this.clip
-    this.clip = null // The send owns the staged PCM until all WAVs have uploaded.
+    this.clip = null // The in-flight send survives leaving the display.
     this.stage = 'sending'
     this.draw()
     try {
@@ -284,7 +289,7 @@ export class LensController {
       if (version !== this.revision) return
       this.showReader()
     } catch (error) {
-      if (version !== this.revision) return
+      if (version !== this.revision) { void clip.discard(); return }
       this.clip = clip
       this.onError(error instanceof Error ? error.message : 'Send failed')
       this.note = 'Send failed'
